@@ -21,6 +21,7 @@
   .lead { color: var(--muted); margin: 0 0 32px; font-size: 16px; }
   .card { background: #fff; border: 1px solid var(--line); border-radius: 14px; padding: 24px; margin-bottom: 16px; }
   .label { font-size: 13px; font-weight: 600; color: var(--muted); margin: 0 0 10px; letter-spacing: 0.02em; }
+  .label.step { font-size: 20px; font-weight: 700; color: var(--ink); letter-spacing: -0.01em; margin-bottom: 14px; }
   .cmd {
     font-family: ui-monospace, "Cascadia Mono", Consolas, monospace; font-size: 13px; color: var(--ink);
     background: var(--canvas); border: 1px solid var(--line); border-radius: 10px; padding: 14px 16px;
@@ -69,7 +70,7 @@
   <div class="note">조치가 필요한 기기에서만 실행하세요. 전원 어댑터를 꽂아 두세요. 끝나면 자동으로 재부팅됩니다.</div>
 
   <section class="card">
-    <p class="label">1. 명령 복사</p>
+    <p class="label step">1. 명령 복사</p>
     <div class="cmd" id="cmd"></div>
     <button class="copy" id="copyBtn" type="button">
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
@@ -78,7 +79,7 @@
   </section>
 
   <section class="card">
-    <p class="label">2. 실행 (터치만으로)</p>
+    <p class="label step">2. 실행</p>
     <ol class="steps">
       <li><div>화면 아래 작업표시줄의 <b>시작 버튼(윈도우 로고)을 길게</b> 누릅니다. <span class="muted">(마우스면 오른쪽 클릭)</span></div></li>
       <li><div>뜨는 메뉴에서 <b>실행</b>을 누릅니다.</div></li>
