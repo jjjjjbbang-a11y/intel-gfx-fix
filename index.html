@@ -78,10 +78,11 @@
   </section>
 
   <section class="card">
-    <p class="label">2. 실행</p>
+    <p class="label">2. 실행 (터치만으로)</p>
     <ol class="steps">
-      <li><div>키보드에서 <kbd>Win</kbd> + <kbd>R</kbd>을 누릅니다.</div></li>
-      <li><div><kbd>Ctrl</kbd> + <kbd>V</kbd>로 붙여 넣고 <kbd>Enter</kbd>를 누릅니다.</div></li>
+      <li><div>화면 아래 작업표시줄의 <b>시작 버튼(윈도우 로고)을 길게</b> 누릅니다. <span class="muted">(마우스면 오른쪽 클릭)</span></div></li>
+      <li><div>뜨는 메뉴에서 <b>실행</b>을 누릅니다.</div></li>
+      <li><div>입력칸을 <b>길게 눌러 붙여넣기</b>를 누른 뒤 <b>확인</b>을 누릅니다.</div></li>
       <li><div>관리자 권한 창에서 <b>예</b>를 누릅니다.</div></li>
       <li><div>진행 창이 뜨고 자동으로 진행됩니다. 끝날 때까지 끄지 마세요. <span class="muted">(약 5~15분)</span></div></li>
       <li><div>자동 재부팅 후 로그인하면 결과 창이 뜹니다. <b>AS 조치 완료</b>가 나오면 끝입니다.</div></li>
@@ -95,7 +96,8 @@
       <li>인텔 공식 사이트에서 드라이버를 받아, 원본과 같은지(SHA-256)와 인텔 서명을 확인한 뒤 새로 설치</li>
       <li>재부팅 후 메모리 무결성 꺼짐·드라이버 버전 확인</li>
     </ul>
-    <p class="muted" style="margin:12px 0 0">Win+R에서 실행이 안 되면 명령 맨 앞에 <code>cmd /c </code>를 붙여 보세요.</p>
+    <p class="muted" style="margin:12px 0 0">키보드가 있으면 <kbd>Win</kbd> + <kbd>R</kbd> → <kbd>Ctrl</kbd> + <kbd>V</kbd> → <kbd>Enter</kbd>로 해도 됩니다.</p>
+    <p class="muted" style="margin:6px 0 0">실행 창에서 안 되면 명령 맨 앞에 <code>cmd /c </code>를 붙여 보세요.</p>
     <details>
       <summary>바꾸지 않고 화면만 시험하기</summary>
       <p class="muted" style="margin:10px 0 0">시작 메뉴에서 PowerShell을 열고 아래 명령을 붙여 넣으세요. 실제로는 아무것도 바꾸지 않습니다.</p>
@@ -124,7 +126,7 @@
   var btn = document.getElementById('copyBtn');
   btn.addEventListener('click', function () {
     copyText(CMD, function () {
-      btn.classList.add('done'); btn.querySelector('span').textContent = '복사됨 — Win+R 누르고 붙여 넣기';
+      btn.classList.add('done'); btn.querySelector('span').textContent = '복사됨 — 시작 버튼 길게 누르기 → 실행';
       setTimeout(function () { btn.classList.remove('done'); btn.querySelector('span').textContent = '명령 복사'; }, 4000);
     });
   });
