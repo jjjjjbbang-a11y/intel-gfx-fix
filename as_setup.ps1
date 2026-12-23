@@ -1,7 +1,8 @@
-﻿param([switch]$Test, [string]$Screenshot, [string]$Server, [switch]$AfterReboot, [switch]$Web)
+﻿param([switch]$Test, [string]$Screenshot, [string]$Server, [switch]$AfterReboot, [switch]$Web, [switch]$Offline)
 # AS 조치: 코어 격리(메모리 무결성) 끄기 + 인텔 7~10세대 그래픽 드라이버 새로 설치(클린)
 # 실행은 같은 폴더의 AS실행.exe 더블클릭. -Test 는 아무것도 바꾸지 않고 화면만 시험.
 # 웹(-Web): 인텔 공식 사이트에서 설치 파일을 받아 지문(SHA-256)·인텔 서명 확인 후 설치 → 30초 뒤 자동 재부팅 → 결과 창
+# 케이블(-Web -Offline): KEY2가 USB로 넣어 준 인텔 원본 exe 를 씀. 인터넷에서 받지 않는 것만 빼고 -Web 과 같음
 #   시작: Win+R → powershell "[Net.ServicePointManager]::SecurityProtocol=3072;iex(irm <gfx.ps1 주소>)"
 # 원격(-Server 주소:포트): 원격서버에서 드라이버를 받아 바로 시작 → 끝나면 30초 뒤 자동 재부팅
 #   → 재부팅 후 로그인하면 결과 확인 창(-AfterReboot, 예약 작업 1회) + 기록을 서버로 보냄
@@ -77,10 +78,53 @@ function Send-NetLog([string]$Suffix, [string]$Text) {
 }
 
 # ---------- 재부팅 후 결과 확인 창 (예약 작업이 로그인 때 1번 실행) ----------
+# ---------- 그래픽 드라이버 직접 지정 (재부팅 후) ----------
+# 장치 관리자 > 드라이버 업데이트 > '목록에서 직접 선택'과 같은 효과: 저장소에 있는 2145 inf를 인텔 그래픽 장치에 강제로 지정
+function Set-IntelDriverForce {
+    $r = [pscustomobject]@{ Done = $false; Reboot = $false; Msg = '' }
+    try {
+        $dev = @(Get-CimInstance Win32_PnPEntity -Filter "PNPClass='Display'" | Where-Object { $_.PNPDeviceID -match 'VEN_8086' }) | Select-Object -First 1
+        if (-not $dev) { $r.Msg = '인텔 그래픽 장치를 못 찾음'; return $r }
+        $devId = [regex]::Match([string]$dev.PNPDeviceID, 'DEV_[0-9A-Fa-f]{4}').Value
+        $inf = @(Get-ChildItem "$env:SystemRoot\INF\oem*.inf" -ErrorAction SilentlyContinue | Where-Object {
+            $c = ''; try { $c = [IO.File]::ReadAllText($_.FullName) } catch {}
+            $c -match '(?im)^\s*Class\s*=\s*Display\b' -and $c -match ('(?im)^\s*DriverVer\s*=.*' + [regex]::Escape($DrvVer)) -and (-not $devId -or $c -match $devId)
+        } | Sort-Object LastWriteTime -Descending) | Select-Object -First 1
+        if (-not $inf) { $r.Msg = "드라이버 저장소에 $DrvVer 없음"; return $r }
+        if (-not ('ASFix.NewDev' -as [type])) {
+            Add-Type -Namespace ASFix -Name NewDev -MemberDefinition '[DllImport("newdev.dll", CharSet = CharSet.Unicode, SetLastError = true)] public static extern bool UpdateDriverForPlugAndPlayDevicesW(IntPtr hwnd, string hardwareId, string fullInfPath, uint flags, out bool rebootRequired);'
+        }
+        $ids = @(@($dev.HardwareID) | Where-Object { $_ } | Sort-Object Length)
+        $err = 0
+        foreach ($hw in $ids) {
+            $rb = $false
+            if ([ASFix.NewDev]::UpdateDriverForPlugAndPlayDevicesW([IntPtr]::Zero, $hw, $inf.FullName, 1, [ref]$rb)) {
+                $r.Done = $true; $r.Reboot = $rb; $r.Msg = "$($inf.Name) 지정 완료"; return $r
+            }
+            $err = [Runtime.InteropServices.Marshal]::GetLastWin32Error()
+        }
+        $r.Msg = "지정 실패 (오류 $err, $($inf.Name))"
+    } catch { $r.Msg = "지정 실패: $($_.Exception.Message)" }
+    return $r
+}
+
 if ($AfterReboot) {
     if (-not $Test) {
         try { Unregister-ScheduledTask -TaskName $TaskName -Confirm:$false -ErrorAction Stop } catch {}
         Start-Sleep -Seconds 5
+    }
+    # 그래픽 드라이버를 장치 관리자에서 직접 고른 것처럼 다시 지정 (화면이 잠깐 깜박일 수 있음)
+    $fx = $null
+    if (-not $Test) {
+        $wf = New-Object Windows.Forms.Form
+        $wf.Text = 'AS 조치'; $wf.ClientSize = New-Object Drawing.Size(460, 110); $wf.FormBorderStyle = 'FixedSingle'; $wf.ControlBox = $false
+        $wf.StartPosition = 'CenterScreen'; $wf.TopMost = $true; $wf.BackColor = [Drawing.Color]::White
+        $wl = New-Object Windows.Forms.Label; $wl.Dock = 'Fill'; $wl.TextAlign = 'MiddleCenter'; $wl.Font = New-Object Drawing.Font('맑은 고딕', 12)
+        $wl.Text = "그래픽 드라이버 지정 중... (1~2분)`r`n화면이 잠깐 깜박일 수 있어요"; $wf.Controls.Add($wl)
+        $wf.Show(); $wf.Refresh(); [Windows.Forms.Application]::DoEvents()
+        $fx = Set-IntelDriverForce
+        $wf.Close(); $wf.Dispose()
+        Start-Sleep -Seconds 3
     }
     $st = $null; try { $st = Get-Content $StateFile -Raw -Encoding UTF8 | ConvertFrom-Json } catch {}
     if ($st -and $st.Server -and -not $Server) { $Server = [string]$st.Server }
@@ -93,29 +137,30 @@ if ($AfterReboot) {
     $l1 = if ($hvOk) { '코어 격리(메모리 무결성): 꺼짐  ✔' } else { "코어 격리(메모리 무결성): $(Get-HvciText $h)  ✘ (안 꺼짐)" }
     $l2 = if ($drvOk) { "인텔 그래픽 드라이버: $DrvVer  ✔" } else { "인텔 그래픽 드라이버: $DrvVer 아님  ✘" }
     $body = "$l1`r`n$l2`r`n`r`n그래픽: $gtxt"
+    if ($fx) { $body += "`r`n드라이버 직접 지정: $($fx.Msg)"; if ($fx.Reboot) { $body += " (재부팅하면 마무리)" } }
     if ($h.Locked -and -not $hvOk) { $body += "`r`n(UEFI 잠금이 걸려 있어 BIOS에서 끄거나 업체 확인 필요)" }
     $txt = "AS 조치 재부팅 후 확인 ($((Get-Date).ToString('yyyy-MM-dd HH:mm'))) PC: $($env:COMPUTERNAME)`r`n$body"
     if ($st -and $st.Log) { $txt += "`r`n`r`n--- 재부팅 전 작업 기록 ---`r`n" + [string]$st.Log }
     try { [IO.File]::WriteAllText((Join-Path $LogDir "확인_$($env:COMPUTERNAME)_$Stamp.txt"), $txt, (New-Object Text.UTF8Encoding($true))) } catch {}
     $sent = Send-NetLog $(if ($ok) { '_완료' } else { '_확인필요' }) $txt
-    if (-not $Test) { Remove-Item $Zip, "$Zip.part", $StateFile -Force -ErrorAction SilentlyContinue }
+    $inPD = $Here -like (Join-Path $env:ProgramData '*')
 
     $f = New-Object Windows.Forms.Form
-    $f.Text = 'AS 조치 결과'; $f.ClientSize = New-Object Drawing.Size(560, 290); $f.FormBorderStyle = 'FixedSingle'; $f.MaximizeBox = $false
+    $f.Text = 'AS 조치 결과'; $f.ClientSize = New-Object Drawing.Size(560, 330); $f.FormBorderStyle = 'FixedSingle'; $f.MaximizeBox = $false
     $f.StartPosition = 'CenterScreen'; $f.TopMost = $true; $f.BackColor = [Drawing.Color]::White
     $t = New-Object Windows.Forms.Label; $t.Location = New-Object Drawing.Point(24, 20); $t.Size = New-Object Drawing.Size(510, 44)
     $t.Font = New-Object Drawing.Font('맑은 고딕', 20, [Drawing.FontStyle]::Bold)
     if ($ok) { $t.Text = 'AS 조치 완료'; $t.ForeColor = [Drawing.Color]::FromArgb(22, 128, 61) }
     else { $t.Text = '확인이 필요해요'; $t.ForeColor = [Drawing.Color]::FromArgb(200, 110, 0) }
     $f.Controls.Add($t)
-    $d = New-Object Windows.Forms.Label; $d.Location = New-Object Drawing.Point(26, 76); $d.Size = New-Object Drawing.Size(510, 140)
+    $d = New-Object Windows.Forms.Label; $d.Location = New-Object Drawing.Point(26, 76); $d.Size = New-Object Drawing.Size(510, 180)
     $d.Font = New-Object Drawing.Font('맑은 고딕', 11); $d.Text = $body
     $f.Controls.Add($d)
-    $s2 = New-Object Windows.Forms.Label; $s2.Location = New-Object Drawing.Point(26, 222); $s2.Size = New-Object Drawing.Size(360, 40)
+    $s2 = New-Object Windows.Forms.Label; $s2.Location = New-Object Drawing.Point(26, 262); $s2.Size = New-Object Drawing.Size(360, 40)
     $s2.Font = New-Object Drawing.Font('맑은 고딕', 9); $s2.ForeColor = [Drawing.Color]::Gray
-    $s2.Text = $(if ($sent) { "기록을 서버($Server)로 보냈어요" } elseif ($Server) { '서버로 기록을 못 보냈어요 (기록은 이 PC에 저장)' } else { '' })
+    $s2.Text = $(if ($sent) { "기록을 서버($Server)로 보냈어요" } elseif ($Server) { '서버로 기록을 못 보냈어요 (기록은 이 PC에 저장)' } else { '[확인]을 누르면 이 태블릿에서 조치 도구가 흔적 없이 삭제돼요.' })
     $f.Controls.Add($s2)
-    $b = New-Object Windows.Forms.Button; $b.Text = '확인'; $b.Location = New-Object Drawing.Point(420, 226); $b.Size = New-Object Drawing.Size(116, 40)
+    $b = New-Object Windows.Forms.Button; $b.Text = '확인'; $b.Location = New-Object Drawing.Point(420, 266); $b.Size = New-Object Drawing.Size(116, 40)
     $b.Font = New-Object Drawing.Font('맑은 고딕', 11, [Drawing.FontStyle]::Bold); $b.Add_Click({ $f.Close() }); $f.Controls.Add($b); $f.AcceptButton = $b
     if ($Screenshot) {
         $f.Add_Shown({
@@ -124,7 +169,16 @@ if ($AfterReboot) {
             $f.DrawToBitmap($bmp, (New-Object Drawing.Rectangle(0, 0, $f.Width, $f.Height))); $bmp.Save($Screenshot); $f.Close()
         })
     }
+    # 자동 닫힘(기술자가 자리를 떠도 지워지도록): 90초 뒤 창 닫힘
+    $auto = New-Object Windows.Forms.Timer; $auto.Interval = 90000
+    $auto.Add_Tick({ $auto.Stop(); $f.Close() }); $f.Add_Shown({ $auto.Start() })
     [void]$f.ShowDialog()
+    # 흔적 없이: 조치 도구 폴더(스크립트·드라이버·기록) 통째로 지연 삭제. 자기 자신을 지우므로 분리된 cmd가 처리
+    if (-not $Test -and $inPD) {
+        $self = $Here
+        $logd = $LogDir
+        Start-Process cmd.exe -WindowStyle Hidden -ArgumentList ('/c cd /d %SystemRoot% & timeout /t 2 >nul & rmdir /s /q "' + $self + '" & rmdir /s /q "' + $logd + '"')
+    }
     exit
 }
 
@@ -158,7 +212,7 @@ $info.BackColor = [Drawing.Color]::FromArgb(245, 246, 248); $info.Padding = New-
 
 $stepNames = @(
     '1. 코어 격리(메모리 무결성) 끄기',
-    $(if ($Web) { '2. 드라이버 받기 (인텔 공식 사이트, 약 280MB) + 정품 확인' } elseif ($Remote) { "2. 드라이버 파일 받기 ($Server) + 압축 풀기" } else { '2. 드라이버 파일 준비 (압축 풀기, 1~3분)' }),
+    $(if ($Offline) { '2. 드라이버 파일 확인 (케이블로 받은 인텔 원본)' } elseif ($Web) { '2. 드라이버 받기 (인텔 공식 사이트, 약 280MB) + 정품 확인' } elseif ($Remote) { "2. 드라이버 파일 받기 ($Server) + 압축 풀기" } else { '2. 드라이버 파일 준비 (압축 풀기, 1~3분)' }),
     "3. 인텔 그래픽 드라이버 새로 설치 ($DrvVer, 5~15분)",
     '4. 마무리 (임시 파일 정리, 기록 저장)'
 )
@@ -295,8 +349,14 @@ function Invoke-Stage {
             Set-Status $(if ($Web) { '인텔 공식 사이트에서 드라이버(약 280MB)를 받는 중이에요...' } else { "드라이버 파일(약 500MB)을 받는 중이에요... ($Server)" }) $blue
             $free = (Get-PSDrive C).Free
             if ($free -lt 5GB) { Stop-WithError 1 ("C 드라이브 남은 공간이 부족해요 ({0:N1}GB, 5GB 이상 필요)" -f ($free / 1GB)); return }
-            Add-Log "드라이버 받기: $DlUrl"
             $script:T0 = Get-Date
+            if ($Offline) {
+                Set-Status '케이블로 받은 드라이버 파일을 확인하는 중이에요...' $blue
+                $script:ProgFile = "$Zip.progress"; [IO.File]::WriteAllText($script:ProgFile, '100|0|0|cached')
+                $script:Job = Start-Job { }
+                $script:Stage = 'download-wait'; return
+            }
+            Add-Log "드라이버 받기: $DlUrl"
             if ($Test) { $script:Stage = 'download-wait'; return }
             $script:ProgFile = "$Zip.progress"
             if (Test-Path $script:ProgFile) { Remove-Item $script:ProgFile -Force }
@@ -356,8 +416,11 @@ function Invoke-Stage {
                 $hash = (Get-FileHash $Zip -Algorithm SHA256).Hash
                 if ($hash -ne $WebHash) { Remove-Item $Zip -Force -ErrorAction SilentlyContinue; Stop-WithError 1 "받은 파일이 인텔 원본과 달라요 (지문 불일치). 다시 실행해 주세요."; return }
                 $sig = Get-AuthenticodeSignature $Zip
-                if ($sig.Status -ne 'Valid' -or $sig.SignerCertificate.Subject -notmatch 'Intel Corporation') { Stop-WithError 1 "설치 파일 서명이 인텔 정품이 아니에요 ($($sig.Status))"; return }
-                Add-Log '인텔 원본 지문(SHA-256)·인텔 서명 확인됨'
+                $sigOk = $sig.Status -eq 'Valid' -and $sig.SignerCertificate.Subject -match 'Intel Corporation'
+                if (-not $sigOk -and -not $Offline) { Stop-WithError 1 "설치 파일 서명이 인텔 정품이 아니에요 ($($sig.Status))"; return }
+                # 인터넷 없는 기기는 인증서 목록이 낡아 서명 확인만 실패할 수 있음. 지문이 같으면 원본이 맞음
+                if (-not $sigOk) { Add-Log "인텔 원본 지문(SHA-256) 확인됨 (서명은 이 기기에서 확인 못 함: $($sig.Status))" }
+                else { Add-Log '인텔 원본 지문(SHA-256)·인텔 서명 확인됨' }
                 Set-Step 1 '완료' $green
                 $script:Stage = 'install-start'; return
             }
@@ -476,7 +539,7 @@ function Invoke-Stage {
                 Set-Status '모두 끝났어요! 재부팅하면 코어 격리 끄기와 새 드라이버가 적용돼요.' $green
             }
             $btnReboot.Visible = $true; $btnClose.Enabled = $true
-            if ($Remote) { Start-AutoReboot }
+            if ($Remote) { Start-AutoReboot } else { Register-VendorAfterReboot }
         }
     }
 }
@@ -487,8 +550,28 @@ $timer.Add_Tick({
     if ($script:Stage -ne 'done') { $timer.Start() }
 })
 
-# ---------- 원격: 재부팅 후 결과 창 예약 + 30초 뒤 자동 재부팅 ----------
-$script:Counting = $false
+# ---------- USB(업체) 모드: 재부팅 후 드라이버 지정 + 결과 창 예약 (자동 재부팅은 안 함) ----------
+# USB 안의 파일은 건드리지 않도록 조치 파일만 C:\ProgramData\IntelGfxAS 에 복사해서 그쪽을 예약
+function Register-VendorAfterReboot {
+    $dst = Join-Path $env:ProgramData 'IntelGfxAS'
+    try {
+        if ($Test) { Add-Log '[시험] 재부팅 후 드라이버 지정·결과 창 예약 (실제로는 안 함)'; return }
+        New-Item -ItemType Directory -Force $dst | Out-Null
+        $me2 = Join-Path $dst 'as_setup.ps1'
+        if ($PSCommandPath -ne $me2) { Copy-Item -LiteralPath $PSCommandPath -Destination $me2 -Force }
+        $st = @{ Server = ''; Log = ($script:Lines -join "`r`n"); At = (Get-Date).ToString('s') }
+        [IO.File]::WriteAllText((Join-Path $dst 'state.json'), ($st | ConvertTo-Json), (New-Object Text.UTF8Encoding($true)))
+        $act = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument "-NoProfile -STA -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$me2`" -AfterReboot"
+        $trg = New-ScheduledTaskTrigger -AtLogOn; $trg.Delay = 'PT15S'
+        $prn = New-ScheduledTaskPrincipal -GroupId 'S-1-5-32-545' -RunLevel Highest
+        $set = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit (New-TimeSpan -Hours 1)
+        Register-ScheduledTask -TaskName $TaskName -Action $act -Trigger $trg -Principal $prn -Settings $set -Force | Out-Null
+        Add-Log '재부팅 후 드라이버 지정·결과 창 예약함'
+        if (-not $script:Shutdown) { Set-Status '모두 끝났어요! [지금 재부팅]을 누르세요. 재부팅 후 그래픽 드라이버 지정과 결과 창이 자동으로 떠요.' $green }
+    } catch { Add-Log "재부팅 후 예약 실패: $($_.Exception.Message)" }
+}
+
+# ---------- 원격: 재부팅 후 결과 창 예약 + 30초 뒤 자동 재부팅 ----------$script:Counting = $false
 $rbTimer = New-Object Windows.Forms.Timer
 $rbTimer.Interval = 1000
 function Start-AutoReboot {
