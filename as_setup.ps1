@@ -10,6 +10,7 @@ $ErrorActionPreference = 'Stop'
 $Here   = Split-Path -Parent $MyInvocation.MyCommand.Path
 $Zip    = Join-Path $Here 'driver_101.2145.zip'
 $DrvVer = '31.0.101.2145'
+$ZipHash = 'FF8C6B8624EB9FBA0DACADEB5CB7C025D48EF28714EC49E1683C841068CDACB9'   # 위 zip의 SHA-256. 드라이버를 새 버전으로 바꾸면 같이 바꿀 것
 $Temp   = Join-Path $env:TEMP 'IntelGfx_AS'
 $HvciKey = 'HKLM:\SYSTEM\CurrentControlSet\Control\DeviceGuard\Scenarios\HypervisorEnforcedCodeIntegrity'
 $Remote = [bool]$Server -or $Web
@@ -65,18 +66,71 @@ $ResultFile = Join-Path $LogDir "결과_$($env:COMPUTERNAME)_$Stamp.txt"
 $IntelLog   = Join-Path $LogDir "IntelGFX_$($env:COMPUTERNAME)_$Stamp.log"
 $script:Lines = New-Object Collections.Generic.List[string]
 
-# 원격일 때 기록을 서버(원격서버 POST /log)로 보냄. 첫 줄은 머리(JSON)
+# 케이블(KEY2)로 왔을 때: 폰 폴더의 기록서버.txt 에 적힌 곳으로도 기록을 보냄 (없으면 안 보냄)
+$LogServer = $Server
+if (-not $LogServer) { try { $LogServer = ([IO.File]::ReadAllText((Join-Path $Here '기록서버.txt'))).Trim() } catch { } }
+if ($LogServer -notmatch '^[\w.\-]+(:\d+)?$') { $LogServer = '' }
+
+# 기록을 서버(원격서버 POST /log)로 보냄. 첫 줄은 머리(JSON)
 function Send-NetLog([string]$Suffix, [string]$Text) {
-    if (-not $Server) { return $false }
+    if (-not $LogServer) { return $false }
     $hdr = @{ app = 'IntelGfxAS'; pc = $env:COMPUTERNAME; suffix = $Suffix; demo = [bool]$Test } | ConvertTo-Json -Compress
     $body = [Text.Encoding]::UTF8.GetBytes($hdr + "`n" + $Text)
-    for ($i = 0; $i -lt 3; $i++) {
-        try { Invoke-WebRequest "http://$Server/log" -Method Post -Body $body -ContentType 'text/plain; charset=utf-8' -UseBasicParsing -TimeoutSec 20 | Out-Null; return $true }
+    for ($i = 0; $i -lt $(if ($Server) { 3 } else { 1 }); $i++) {
+        try { Invoke-WebRequest "http://$LogServer/log" -Method Post -Body $body -ContentType 'text/plain; charset=utf-8' -UseBasicParsing -TimeoutSec $(if ($Server) { 20 } else { 6 }) | Out-Null; return $true }
         catch { Start-Sleep -Seconds 2 }
     }
     return $false
 }
 
+# ── 드라이버 설치 문제 진단 (2026-12-30, 업데이트도구 QuickUpdate.ps1 과 인텔그래픽AS as_setup.ps1 이 같은 코드) ──
+# 인터넷(또는 사무실 서버) 시각과 이 기기 시계의 차이(분). 확인 못 하면 $null
+function Get-ClockGap([string[]]$Urls) {
+    foreach ($u in $Urls) {
+        $res = $null
+        try {
+            $req = [Net.HttpWebRequest]::Create($u); $req.Timeout = 5000; $req.Proxy = $null
+            $res = $req.GetResponse()
+            $real = [DateTime]::Parse($res.Headers['Date'], [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]'AdjustToUniversal, AssumeUniversal')
+            return [Math]::Round(($real - [DateTime]::UtcNow).TotalMinutes, 1)
+        } catch { } finally { if ($res) { $res.Close() } }
+    }
+    return $null
+}
+# 드라이버 묶음의 서명(.cat)이 이 기기에서 확인되는지. 안 되는 것만 돌려줌
+function Get-BadCatalog([string]$Dir) {
+    @(Get-ChildItem -LiteralPath $Dir -Recurse -Filter *.cat -ErrorAction SilentlyContinue | ForEach-Object {
+        $s = Get-AuthenticodeSignature -LiteralPath $_.FullName
+        if ($s.Status -ne 'Valid') { "$($_.Name) ($($s.Status))" }
+    })
+}
+# 윈도우 드라이버 설치 기록(setupapi.dev.log)에서 $From 뒤에 생긴 실패만 뽑음. $All 이 아니면 서명 관련 실패만
+$DevLog = "$env:SystemRoot\INF\setupapi.dev.log"
+function Get-DevLogPos { try { [long](Get-Item -LiteralPath $DevLog -ErrorAction Stop).Length } catch { [long]0 } }
+function Get-DriverError([long]$From, [bool]$All) {
+    $out = New-Object Collections.Generic.List[string]
+    $fs = $null
+    try {
+        $fs = New-Object IO.FileStream $DevLog, 'Open', 'Read', 'ReadWrite, Delete'
+        if ($From -gt $fs.Length) { $From = 0 }                                   # 기록 파일이 새로 바뀐 경우
+        $From = [Math]::Max($From, $fs.Length - 20MB)
+        [void]$fs.Seek($From, 'Begin')
+        $rd = New-Object IO.StreamReader $fs
+        $sec = New-Object Collections.Generic.List[string]; $fail = $false
+        while ($true) {
+            $line = $rd.ReadLine()
+            if ($null -eq $line -or $line -match '^>>>\s+\[') {
+                if ($fail -and ($All -or ($sec -join "`n") -match '0x800b|0x80096|0xe000024|\bsig:')) { $out.AddRange($sec) }
+                if ($null -eq $line -or $out.Count -gt 150) { break }
+                $sec.Clear(); $sec.Add($line); $fail = $false
+            }
+            elseif ($line -match '^!') { if ($sec.Count -lt 40) { $sec.Add($line) }; if ($line -match '^!!!') { $fail = $true } }
+            elseif ($line -match '^>>>\s+Section start') { $sec.Add($line) }
+            elseif ($line -match '^<<<\s+\[Exit status: FAILURE') { $sec.Add($line); $fail = $true }
+        }
+    } catch { $out.Add("(드라이버 설치 기록을 못 읽음: $($_.Exception.Message))") } finally { if ($fs) { $fs.Dispose() } }
+    return , @($out | Select-Object -First 150)
+}
 # ---------- 아이워크 버튼 설정 (2026-12-30, 업데이트도구 QuickUpdate.ps1 과 같은 값) ----------
 # 설정 > 전원 및 배터리 > 덮개, 전원, 절전 단추 컨트롤: 전원·절전 단추 = 디스플레이 끄기(4), 덮개 = 아무 것도 하지 않음(0)
 # 아이워크만. 케이블(-Offline)은 폰의 iWork20 폴더로 온 것이라 모델 이름이 비어 있어도 아이워크로 봄
@@ -147,7 +201,9 @@ if ($AfterReboot) {
         $wl = New-Object Windows.Forms.Label; $wl.Dock = 'Fill'; $wl.TextAlign = 'MiddleCenter'; $wl.Font = New-Object Drawing.Font('맑은 고딕', 12)
         $wl.Text = "그래픽 드라이버 지정 중... (1~2분)`r`n화면이 잠깐 깜박일 수 있어요"; $wf.Controls.Add($wl)
         $wf.Show(); $wf.Refresh(); [Windows.Forms.Application]::DoEvents()
+        $devPos = Get-DevLogPos
         $fx = Set-IntelDriverForce
+        $fxErr = $(if (-not $fx.Done) { Get-DriverError $devPos $true })
         $wf.Close(); $wf.Dispose()
         Start-Sleep -Seconds 3
     }
@@ -170,6 +226,7 @@ if ($AfterReboot) {
     if ($fx) { $body += "`r`n드라이버 직접 지정: $($fx.Msg)"; if ($fx.Reboot) { $body += " (재부팅하면 마무리)" } }
     if ($h.Locked -and -not $hvOk) { $body += "`r`n(UEFI 잠금이 걸려 있어 BIOS에서 끄거나 업체 확인 필요)" }
     $txt = "AS 조치 재부팅 후 확인 ($((Get-Date).ToString('yyyy-MM-dd HH:mm'))) PC: $($env:COMPUTERNAME)`r`n$body"
+    if ($fxErr) { $txt += "`r`n`r`n--- 윈도우 드라이버 설치 기록 (직접 지정 실패) ---`r`n" + ($fxErr -join "`r`n") }
     if ($st -and $st.Log) { $txt += "`r`n`r`n--- 재부팅 전 작업 기록 ---`r`n" + [string]$st.Log }
     try { [IO.File]::WriteAllText((Join-Path $LogDir "확인_$($env:COMPUTERNAME)_$Stamp.txt"), $txt, (New-Object Text.UTF8Encoding($true))) } catch {}
     $sent = Send-NetLog $(if ($ok) { '_완료' } else { '_확인필요' }) $txt
@@ -188,7 +245,7 @@ if ($AfterReboot) {
     $f.Controls.Add($d)
     $s2 = New-Object Windows.Forms.Label; $s2.Location = New-Object Drawing.Point(26, 288); $s2.Size = New-Object Drawing.Size(360, 40)
     $s2.Font = New-Object Drawing.Font('맑은 고딕', 9); $s2.ForeColor = [Drawing.Color]::Gray
-    $s2.Text = $(if ($sent) { "기록을 서버($Server)로 보냈어요" } elseif ($Server) { '서버로 기록을 못 보냈어요 (기록은 이 PC에 저장)' } else { '[확인]을 누르면 이 태블릿에서 조치 도구가 흔적 없이 삭제돼요.' })
+    $s2.Text = $(if ($sent -and $Server) { "기록을 서버($Server)로 보냈어요" } elseif ($Server) { '서버로 기록을 못 보냈어요 (기록은 이 PC에 저장)' } else { '[확인]을 누르면 이 태블릿에서 조치 도구가 흔적 없이 삭제돼요.' })
     $f.Controls.Add($s2)
     $b = New-Object Windows.Forms.Button; $b.Text = '확인'; $b.Location = New-Object Drawing.Point(420, 292); $b.Size = New-Object Drawing.Size(116, 40)
     $b.Font = New-Object Drawing.Font('맑은 고딕', 11, [Drawing.FontStyle]::Bold); $b.Add_Click({ $f.Close() }); $f.Controls.Add($b); $f.AcceptButton = $b
@@ -294,6 +351,17 @@ function Add-Log($t) {
     $line = "[$(Get-Date -Format 'HH:mm:ss')] $t"
     $script:Lines.Add($line); $logBox.AppendText($line + "`r`n")
 }
+# 화면에는 한 줄만, 기록에는 전부 남김
+function Add-DriverError([bool]$All) {
+    $e = Get-DriverError ([long]$script:DevPos) $All
+    if ($e.Count) {
+        Add-Log "윈도우 드라이버 설치 기록에서 실패 $(@($e | Where-Object { $_ -match '^>>>\s+\[' }).Count)건 발견 (기록 파일에 남김)"
+        $script:Lines.Add('----- 윈도우 드라이버 설치 기록 (실패한 부분) -----'); foreach ($x in $e) { $script:Lines.Add($x) }; $script:Lines.Add('----- 끝 -----')
+    } elseif ($All) { Add-Log '윈도우 드라이버 설치 기록에는 실패가 없음' }
+    if ($All -and (Test-Path $IntelLog)) {
+        $script:Lines.Add('----- 인텔 설치 기록 (마지막 60줄) -----'); foreach ($x in @(Get-Content $IntelLog -Tail 60)) { $script:Lines.Add([string]$x) }; $script:Lines.Add('----- 끝 -----')
+    }
+}
 function Set-Step($i, $text, $color) { $script:StepLbl[$i].Text = $text; $script:StepLbl[$i].ForeColor = $color; $form.Refresh() }
 function Set-Status($t, $color) { $status.Text = $t; $status.ForeColor = $color; $form.Refresh() }
 
@@ -332,7 +400,7 @@ function Stop-WithError($i, $msg) {
     try { if (Test-Path $Temp) { Remove-Item $Temp -Recurse -Force -ErrorAction SilentlyContinue } } catch {}
     Save-Result
     Add-Log "기록 저장: $ResultFile"
-    if ($Remote) { if (Send-NetLog '_오류' (Get-ResultText)) { Add-Log "기록을 서버($Server)로 보냄" } }
+    if ($Remote) { if (Send-NetLog '_오류' (Get-ResultText)) { Add-Log "기록을 서버($LogServer)로 보냄" } }
     $btnClose.Enabled = $true
 }
 
@@ -398,8 +466,8 @@ function Invoke-Stage {
             $script:ProgFile = "$Zip.progress"
             if (Test-Path $script:ProgFile) { Remove-Item $script:ProgFile -Force }
             # 받으면서 진행률을 ProgFile 에 기록 (퍼센트|받은MB|전체MB). 이미 같은 크기가 있으면 건너뜀. 3번까지 다시 시도
-            $script:Job = Start-Job -ArgumentList $DlUrl, $Zip, $script:ProgFile -ScriptBlock {
-                param($url, $out, $prog)
+            $script:Job = Start-Job -ArgumentList $DlUrl, $Zip, $script:ProgFile, $(if ($Web) { $WebHash } else { $ZipHash }) -ScriptBlock {
+                param($url, $out, $prog, $want)
                 try { [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor 3072 } catch {}   # 예전 윈도우10은 TLS1.2가 꺼져 있음
                 $last = ''
                 for ($try = 1; $try -le 3; $try++) {
@@ -409,7 +477,10 @@ function Invoke-Stage {
                         $res = $req.GetResponse()
                         $total = [long]$res.ContentLength
                         if ($total -le 0) { throw '파일 크기를 모름' }
-                        if ((Test-Path $out) -and (Get-Item $out).Length -eq $total) { [IO.File]::WriteAllText($prog, "100|0|0|cached"); return }
+                        if ((Test-Path $out) -and (Get-Item $out).Length -eq $total) {
+                            if ((Get-FileHash $out -Algorithm SHA256).Hash -eq $want) { [IO.File]::WriteAllText($prog, "100|0|0|cached"); return }
+                            Remove-Item $out -Force   # 크기만 같고 내용이 깨진 파일
+                        }
                         $in = $res.GetResponseStream(); $fs = [IO.File]::Create("$out.part")
                         $buf = New-Object byte[] 1048576; $done = [long]0; $lastPc = -1
                         while (($n = $in.Read($buf, 0, $buf.Length)) -gt 0) {
@@ -419,6 +490,7 @@ function Invoke-Stage {
                         }
                         $fs.Close(); $fs = $null
                         if ($done -ne $total) { throw "중간에 끊김 ($done / $total)" }
+                        if ((Get-FileHash "$out.part" -Algorithm SHA256).Hash -ne $want) { throw '받은 파일이 원본과 달라요 (깨짐)' }
                         Move-Item "$out.part" $out -Force
                         return
                     } catch { $last = $_.Exception.Message; Start-Sleep -Seconds 3 }
@@ -475,8 +547,9 @@ function Invoke-Stage {
             $script:ProgFile = "$Temp.progress"
             if (Test-Path $script:ProgFile) { Remove-Item $script:ProgFile -Force }
             # 파일 단위로 풀면서 진행률(0~100)을 ProgFile 에 기록
-            $script:Job = Start-Job -ArgumentList $Zip, $Temp, $script:ProgFile -ScriptBlock {
-                param($zip, $dest, $prog)
+            $script:Job = Start-Job -ArgumentList $Zip, $Temp, $script:ProgFile, $(if ($Remote) { '' } else { $ZipHash }) -ScriptBlock {
+                param($zip, $dest, $prog, $want)
+                if ($want -and (Get-FileHash $zip -Algorithm SHA256).Hash -ne $want) { throw '드라이버 파일이 원본과 달라요 (복사 중에 깨졌을 수 있어요). 다시 복사해 주세요.' }
                 Add-Type -AssemblyName System.IO.Compression.FileSystem
                 if (Test-Path $dest) { Remove-Item $dest -Recurse -Force }
                 $root = [IO.Path]::GetFullPath($dest).TrimEnd('\') + '\'
@@ -527,6 +600,24 @@ function Invoke-Stage {
         'install-start' {
             Set-Step 2 '진행 중' $blue
             Set-Status '인텔 그래픽 드라이버를 새로 설치하는 중이에요. 화면이 깜빡이거나 잠깐 꺼질 수 있어요. 끝날 때까지 끄지 마세요.' $blue
+            # 시계가 틀리거나 서명 확인이 안 되면 설치 중에 '게시자를 확인할 수 없습니다' 창이 뜰 수 있어 미리 확인하고 기록
+            if (-not $Test) {
+                $urls = @($(if ($LogServer) { "http://$LogServer/" }), 'http://www.msftconnecttest.com/connecttest.txt' | Where-Object { $_ })
+                $gap = Get-ClockGap $urls
+                if ($null -ne $gap -and [Math]::Abs($gap) -gt 10) {
+                    Add-Log "시계가 $([Math]::Abs($gap))분 틀림 (이 기기: $(Get-Date -Format 'yyyy-MM-dd HH:mm')) - 인터넷 시간으로 맞추는 중"
+                    $was = $gap
+                    try { Start-Service w32time -ErrorAction Stop; & w32tm.exe /resync /force 2>&1 | Out-Null } catch { }
+                    Start-Sleep 2; $gap = Get-ClockGap $urls
+                    if ($null -ne $gap -and $script:Start) { $script:Start = $script:Start.AddMinutes($was - $gap) }
+                }
+                Add-Log $(if ($null -eq $gap) { "시계 확인 못 함 (이 기기: $(Get-Date -Format 'yyyy-MM-dd HH:mm'))" } elseif ([Math]::Abs($gap) -gt 10) { "주의: 시계가 아직 $([Math]::Abs($gap))분 틀림. 날짜와 시간을 직접 맞춰 주세요" } else { "시계 확인: 맞음 ($(Get-Date -Format 'yyyy-MM-dd HH:mm'))" })
+                if (-not $Web) {
+                    $badCat = @(Get-BadCatalog $Temp)
+                    Add-Log $(if ($badCat.Count) { "주의: 드라이버 서명 확인 안 됨: $($badCat -join ', ')" } else { '드라이버 서명 확인: 모두 정상' })
+                }
+                $script:DevPos = Get-DevLogPos
+            }
             $script:T0 = Get-Date
             $args2 = @('-s', '-f', '-o', '--terminateProcesses', '--report', "`"$IntelLog`"")
             Add-Log "설치 시작: Installer.exe $($args2 -join ' ')"
@@ -555,6 +646,7 @@ function Invoke-Stage {
             # 웹: 압축 풀림 exe가 낯선 코드를 줄 수 있어 재부팅 후 확인 창에서 최종 판단
             if ($Web -and -not $ExitMsg.ContainsKey($code)) { Add-Log "설치 결과 코드 $code (재부팅 후 결과 창에서 적용 여부 확인)"; $code = 0; $msg = '설치 끝남 (재부팅 후 확인)' }
             Add-Log "설치 결과: 코드 $code - $msg"
+            if (-not $Test) { Add-DriverError ($OkCodes -notcontains $code) }
             Set-Step 3 '진행 중' $blue
             if (-not $Test -and (Test-Path $Temp)) { try { Remove-Item $Temp -Recurse -Force -ErrorAction Stop; Add-Log '임시 파일 정리 완료' } catch { Add-Log "임시 파일 일부 남음: $Temp" } }
             if ($OkCodes -notcontains $code) {
@@ -626,7 +718,7 @@ function Start-AutoReboot {
         } catch { $taskOk = $false; Add-Log "재부팅 후 확인 창 예약 실패: $($_.Exception.Message)" }
     }
     Save-Result
-    if (Send-NetLog '_재부팅전' (Get-ResultText)) { Add-Log "기록을 서버($Server)로 보냄" }
+    if (Send-NetLog '_재부팅전' (Get-ResultText)) { Add-Log "기록을 서버($LogServer)로 보냄" }
     $script:Left = 30; $script:Counting = $true
     $btnClose.Text = '재부팅 취소'
     Show-Countdown
