@@ -77,6 +77,31 @@ function Send-NetLog([string]$Suffix, [string]$Text) {
     return $false
 }
 
+# ---------- 아이워크 버튼 설정 (2026-12-30, 업데이트도구 QuickUpdate.ps1 과 같은 값) ----------
+# 설정 > 전원 및 배터리 > 덮개, 전원, 절전 단추 컨트롤: 전원·절전 단추 = 디스플레이 끄기(4), 덮개 = 아무 것도 하지 않음(0)
+# 아이워크만. 케이블(-Offline)은 폰의 iWork20 폴더로 온 것이라 모델 이름이 비어 있어도 아이워크로 봄
+function Test-Iwork {
+    if ($Offline) { return $true }
+    try {
+        $cs = Get-CimInstance Win32_ComputerSystem
+        $m = @($cs.Manufacturer, $cs.Model, $cs.SystemFamily, $cs.SystemSKUNumber, (Get-CimInstance Win32_BaseBoard).Product) -join ' / '
+        return ($m -match '(?<![A-Za-z0-9])IWORK')
+    } catch { return $false }
+}
+# 바꾼 뒤 다시 읽어서 확인하고, 안 바뀐 항목 이름을 돌려줌 (빈 목록이면 성공)
+function Set-ButtonAction([string]$Scheme = 'SCHEME_CURRENT') {
+    $ErrorActionPreference = 'Continue'
+    $bad = @()
+    foreach ($b in @(@('전원 단추', 'PBUTTONACTION', 4), @('절전 단추', 'SBUTTONACTION', 4), @('덮개', 'LIDACTION', 0))) {
+        & powercfg.exe /setacvalueindex $Scheme SUB_BUTTONS $b[1] $b[2] 2>$null | Out-Null
+        & powercfg.exe /setdcvalueindex $Scheme SUB_BUTTONS $b[1] $b[2] 2>$null | Out-Null
+        $hex = @([regex]::Matches(((& powercfg.exe /qh $Scheme SUB_BUTTONS $b[1] 2>$null) -join "`n"), '0x([0-9a-fA-F]{8})') | ForEach-Object { [Convert]::ToInt32($_.Groups[1].Value, 16) })
+        if ($hex.Count -lt 2 -or $hex[-2] -ne $b[2] -or $hex[-1] -ne $b[2]) { $bad += $b[0] }
+    }
+    if ($Scheme -eq 'SCHEME_CURRENT') { & powercfg.exe /setactive SCHEME_CURRENT 2>$null | Out-Null }
+    return , $bad
+}
+
 # ---------- 재부팅 후 결과 확인 창 (예약 작업이 로그인 때 1번 실행) ----------
 # ---------- 그래픽 드라이버 직접 지정 (재부팅 후) ----------
 # 장치 관리자 > 드라이버 업데이트 > '목록에서 직접 선택'과 같은 효과: 저장소에 있는 2145 inf를 인텔 그래픽 장치에 강제로 지정
@@ -132,11 +157,16 @@ if ($AfterReboot) {
     $gpus = Get-Gpus
     $drvOk = [bool](@($gpus) | Where-Object { $_.Name -match 'Intel' -and $_.Ver -eq $DrvVer })
     $hvOk = -not $h.Running
-    $ok = $drvOk -and $hvOk
+    # 아이워크: 재부팅 전에 넣은 버튼 설정을 다시 넣고 확인
+    $btn = $null
+    if ((Test-Iwork) -or ($st -and $st.Iwork)) { $btn = @(); if (-not $Test) { $btn = Set-ButtonAction } }
+    $ok = $drvOk -and $hvOk -and ($null -eq $btn -or -not $btn.Count)
     $gtxt = (@($gpus) | ForEach-Object { "$($_.Name) ($($_.Ver))" }) -join ', '
     $l1 = if ($hvOk) { '코어 격리(메모리 무결성): 꺼짐  ✔' } else { "코어 격리(메모리 무결성): $(Get-HvciText $h)  ✘ (안 꺼짐)" }
     $l2 = if ($drvOk) { "인텔 그래픽 드라이버: $DrvVer  ✔" } else { "인텔 그래픽 드라이버: $DrvVer 아님  ✘" }
-    $body = "$l1`r`n$l2`r`n`r`n그래픽: $gtxt"
+    $body = "$l1`r`n$l2"
+    if ($null -ne $btn) { $body += $(if ($btn.Count) { "`r`n버튼 설정: 안 바뀜 ($($btn -join ', '))  ✘" } else { "`r`n버튼 설정: 전원·절전 = 디스플레이 끄기, 덮개 = 안 함  ✔" }) }
+    $body += "`r`n`r`n그래픽: $gtxt"
     if ($fx) { $body += "`r`n드라이버 직접 지정: $($fx.Msg)"; if ($fx.Reboot) { $body += " (재부팅하면 마무리)" } }
     if ($h.Locked -and -not $hvOk) { $body += "`r`n(UEFI 잠금이 걸려 있어 BIOS에서 끄거나 업체 확인 필요)" }
     $txt = "AS 조치 재부팅 후 확인 ($((Get-Date).ToString('yyyy-MM-dd HH:mm'))) PC: $($env:COMPUTERNAME)`r`n$body"
@@ -146,21 +176,21 @@ if ($AfterReboot) {
     $inPD = $Here -like (Join-Path $env:ProgramData '*')
 
     $f = New-Object Windows.Forms.Form
-    $f.Text = 'AS 조치 결과'; $f.ClientSize = New-Object Drawing.Size(560, 330); $f.FormBorderStyle = 'FixedSingle'; $f.MaximizeBox = $false
+    $f.Text = 'AS 조치 결과'; $f.ClientSize = New-Object Drawing.Size(560, 356); $f.FormBorderStyle = 'FixedSingle'; $f.MaximizeBox = $false
     $f.StartPosition = 'CenterScreen'; $f.TopMost = $true; $f.BackColor = [Drawing.Color]::White
     $t = New-Object Windows.Forms.Label; $t.Location = New-Object Drawing.Point(24, 20); $t.Size = New-Object Drawing.Size(510, 44)
     $t.Font = New-Object Drawing.Font('맑은 고딕', 20, [Drawing.FontStyle]::Bold)
     if ($ok) { $t.Text = 'AS 조치 완료'; $t.ForeColor = [Drawing.Color]::FromArgb(22, 128, 61) }
     else { $t.Text = '확인이 필요해요'; $t.ForeColor = [Drawing.Color]::FromArgb(200, 110, 0) }
     $f.Controls.Add($t)
-    $d = New-Object Windows.Forms.Label; $d.Location = New-Object Drawing.Point(26, 76); $d.Size = New-Object Drawing.Size(510, 180)
+    $d = New-Object Windows.Forms.Label; $d.Location = New-Object Drawing.Point(26, 76); $d.Size = New-Object Drawing.Size(510, 206)
     $d.Font = New-Object Drawing.Font('맑은 고딕', 11); $d.Text = $body
     $f.Controls.Add($d)
-    $s2 = New-Object Windows.Forms.Label; $s2.Location = New-Object Drawing.Point(26, 262); $s2.Size = New-Object Drawing.Size(360, 40)
+    $s2 = New-Object Windows.Forms.Label; $s2.Location = New-Object Drawing.Point(26, 288); $s2.Size = New-Object Drawing.Size(360, 40)
     $s2.Font = New-Object Drawing.Font('맑은 고딕', 9); $s2.ForeColor = [Drawing.Color]::Gray
     $s2.Text = $(if ($sent) { "기록을 서버($Server)로 보냈어요" } elseif ($Server) { '서버로 기록을 못 보냈어요 (기록은 이 PC에 저장)' } else { '[확인]을 누르면 이 태블릿에서 조치 도구가 흔적 없이 삭제돼요.' })
     $f.Controls.Add($s2)
-    $b = New-Object Windows.Forms.Button; $b.Text = '확인'; $b.Location = New-Object Drawing.Point(420, 266); $b.Size = New-Object Drawing.Size(116, 40)
+    $b = New-Object Windows.Forms.Button; $b.Text = '확인'; $b.Location = New-Object Drawing.Point(420, 292); $b.Size = New-Object Drawing.Size(116, 40)
     $b.Font = New-Object Drawing.Font('맑은 고딕', 11, [Drawing.FontStyle]::Bold); $b.Add_Click({ $f.Close() }); $f.Controls.Add($b); $f.AcceptButton = $b
     if ($Screenshot) {
         $f.Add_Shown({
@@ -341,6 +371,13 @@ function Invoke-Stage {
             if (-not $Test -and $after -ne 0) { Stop-WithError 0 '메모리 무결성 설정을 바꾸지 못했어요'; return }
             Add-Log '메모리 무결성 끄기 설정 완료 (재부팅하면 적용)'
             if ($h.Locked -or $h.Policy -eq 1 -or $h.Policy -eq 2) { Set-Step 0 '완료 (주의 확인)' $orange } else { Set-Step 0 '완료' $green }
+            if (Test-Iwork) {
+                if ($Test) { Add-Log '[시험] 아이워크 버튼 설정 (실제로는 안 바꿈)' }
+                else {
+                    $bad = Set-ButtonAction
+                    Add-Log $(if ($bad.Count) { "아이워크 버튼 설정 안 바뀜: $($bad -join ', ') (재부팅 후 다시 시도)" } else { '아이워크 버튼 설정: 전원·절전 단추 = 디스플레이 끄기, 덮개 = 아무 것도 하지 않음' })
+                }
+            }
             Set-Pct $P.hv '코어 격리 끄기 완료'
             $script:Stage = $(if ($Remote) { 'download-start' } else { 'extract-start' })
         }
@@ -559,7 +596,7 @@ function Register-VendorAfterReboot {
         New-Item -ItemType Directory -Force $dst | Out-Null
         $me2 = Join-Path $dst 'as_setup.ps1'
         if ($PSCommandPath -ne $me2) { Copy-Item -LiteralPath $PSCommandPath -Destination $me2 -Force }
-        $st = @{ Server = ''; Log = ($script:Lines -join "`r`n"); At = (Get-Date).ToString('s') }
+        $st = @{ Server = ''; Iwork = (Test-Iwork); Log = ($script:Lines -join "`r`n"); At = (Get-Date).ToString('s') }
         [IO.File]::WriteAllText((Join-Path $dst 'state.json'), ($st | ConvertTo-Json), (New-Object Text.UTF8Encoding($true)))
         $act = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument "-NoProfile -STA -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$me2`" -AfterReboot"
         $trg = New-ScheduledTaskTrigger -AtLogOn; $trg.Delay = 'PT15S'
@@ -575,7 +612,7 @@ function Register-VendorAfterReboot {
 $rbTimer = New-Object Windows.Forms.Timer
 $rbTimer.Interval = 1000
 function Start-AutoReboot {
-    $st = @{ Server = $Server; Log = ($script:Lines -join "`r`n"); At = (Get-Date).ToString('s') }
+    $st = @{ Server = $Server; Iwork = (Test-Iwork); Log = ($script:Lines -join "`r`n"); At = (Get-Date).ToString('s') }
     try { [IO.File]::WriteAllText($StateFile, ($st | ConvertTo-Json), (New-Object Text.UTF8Encoding($true))) } catch {}
     $taskOk = $true
     if (-not $Test) {
