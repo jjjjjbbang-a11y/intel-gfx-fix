@@ -60,8 +60,10 @@ function Get-Gpus { @(Get-CimInstance Win32_VideoController | ForEach-Object { [
 $Stamp = Get-Date -Format 'yyyyMMdd_HHmm'
 $LogDir = Join-Path $Here '기록'
 if ($Test) { $LogDir = Join-Path $env:TEMP 'AS조치_시험기록' }
-try { New-Item -ItemType Directory -Force $LogDir | Out-Null; [IO.File]::WriteAllText((Join-Path $LogDir '.w'), 'x'); Remove-Item (Join-Path $LogDir '.w') -Force }
-catch { $LogDir = Join-Path ([Environment]::GetFolderPath('Desktop')) 'AS조치_기록'; New-Item -ItemType Directory -Force $LogDir | Out-Null }
+# 깃허브 웹 버전(-Web, 케이블 아님)은 업체 기기에 기록 파일을 남기지 않음 (2026-12-30 사용자 결정). 케이블은 기록서버.txt 가 같이 옴
+$NoLog = $Web -and -not $Offline -and -not (Test-Path -LiteralPath (Join-Path $Here '기록서버.txt'))
+if (-not $NoLog) { try { New-Item -ItemType Directory -Force $LogDir | Out-Null; [IO.File]::WriteAllText((Join-Path $LogDir '.w'), 'x'); Remove-Item (Join-Path $LogDir '.w') -Force }
+catch { $LogDir = Join-Path ([Environment]::GetFolderPath('Desktop')) 'AS조치_기록'; New-Item -ItemType Directory -Force $LogDir | Out-Null } }
 $ResultFile = Join-Path $LogDir "결과_$($env:COMPUTERNAME)_$Stamp.txt"
 $IntelLog   = Join-Path $LogDir "IntelGFX_$($env:COMPUTERNAME)_$Stamp.log"
 $script:Lines = New-Object Collections.Generic.List[string]
@@ -228,7 +230,7 @@ if ($AfterReboot) {
     $txt = "AS 조치 재부팅 후 확인 ($((Get-Date).ToString('yyyy-MM-dd HH:mm'))) PC: $($env:COMPUTERNAME)`r`n$body"
     if ($fxErr) { $txt += "`r`n`r`n--- 윈도우 드라이버 설치 기록 (직접 지정 실패) ---`r`n" + ($fxErr -join "`r`n") }
     if ($st -and $st.Log) { $txt += "`r`n`r`n--- 재부팅 전 작업 기록 ---`r`n" + [string]$st.Log }
-    try { [IO.File]::WriteAllText((Join-Path $LogDir "확인_$($env:COMPUTERNAME)_$Stamp.txt"), $txt, (New-Object Text.UTF8Encoding($true))) } catch {}
+    if (-not $NoLog) { try { [IO.File]::WriteAllText((Join-Path $LogDir "확인_$($env:COMPUTERNAME)_$Stamp.txt"), $txt, (New-Object Text.UTF8Encoding($true))) } catch {} }
     $sent = Send-NetLog $(if ($ok) { '_완료' } else { '_확인필요' }) $txt
     $inPD = $Here -like (Join-Path $env:ProgramData '*')
 
@@ -301,7 +303,7 @@ $stepNames = @(
     '1. 코어 격리(메모리 무결성) 끄기',
     $(if ($Offline) { '2. 드라이버 파일 확인 (케이블로 받은 인텔 원본)' } elseif ($Web) { '2. 드라이버 받기 (인텔 공식 사이트, 약 280MB) + 정품 확인' } elseif ($Remote) { "2. 드라이버 파일 받기 ($Server) + 압축 풀기" } else { '2. 드라이버 파일 준비 (압축 풀기, 1~3분)' }),
     "3. 인텔 그래픽 드라이버 새로 설치 ($DrvVer, 5~15분)",
-    '4. 마무리 (임시 파일 정리, 기록 저장)'
+    $(if ($NoLog) { '4. 마무리 (임시 파일 정리)' } else { '4. 마무리 (임시 파일 정리, 기록 저장)' })
 )
 $script:StepLbl = @()
 for ($i = 0; $i -lt 4; $i++) {
@@ -353,6 +355,7 @@ function Add-Log($t) {
 }
 # 화면에는 한 줄만, 기록에는 전부 남김
 function Add-DriverError([bool]$All) {
+    if ($NoLog) { return }
     $e = Get-DriverError ([long]$script:DevPos) $All
     if ($e.Count) {
         Add-Log "윈도우 드라이버 설치 기록에서 실패 $(@($e | Where-Object { $_ -match '^>>>\s+\[' }).Count)건 발견 (기록 파일에 남김)"
@@ -387,6 +390,7 @@ function Show-Info {
 
 function Get-ResultText { "AS 조치 결과 ($((Get-Date).ToString('yyyy-MM-dd HH:mm')))`r`n" + $info.Text + "`r`n`r`n" + ($script:Lines -join "`r`n") }
 function Save-Result {
+    if ($NoLog) { return }
     try { [IO.File]::WriteAllText($ResultFile, (Get-ResultText), (New-Object Text.UTF8Encoding($true))) } catch {}
 }
 
@@ -399,7 +403,7 @@ function Stop-WithError($i, $msg) {
     Set-Status "문제가 생겨서 멈췄어요: $msg" $red
     try { if (Test-Path $Temp) { Remove-Item $Temp -Recurse -Force -ErrorAction SilentlyContinue } } catch {}
     Save-Result
-    Add-Log "기록 저장: $ResultFile"
+    if (-not $NoLog) { Add-Log "기록 저장: $ResultFile" }
     if ($Remote) { if (Send-NetLog '_오류' (Get-ResultText)) { Add-Log "기록을 서버($LogServer)로 보냄" } }
     $btnClose.Enabled = $true
 }
@@ -408,7 +412,7 @@ function Stop-WithError($i, $msg) {
 $ExitMsg = @{
     0 = '설치 완료'; 2 = '설치 완료 (재부팅 진행)'; 14 = '설치 완료 (재부팅 필요)'
     17 = '설치 완료 (전원 끄는 중)'; 18 = '설치 완료 (완전히 껐다 켜야 함)'
-    1 = '알 수 없는 오류 (기록 폴더의 IntelGFX 로그 확인)'; 5 = '지원하지 않는 윈도우 버전'
+    1 = $(if ($NoLog) { '알 수 없는 오류' } else { '알 수 없는 오류 (기록 폴더의 IntelGFX 로그 확인)' }); 5 = '지원하지 않는 윈도우 버전'
     6 = '설치가 중간에 닫힘'; 7 = '설치 옵션 오류'; 8 = '이 PC에 맞는 인텔 그래픽 장치가 없음 (7~10세대 인텔 그래픽이 아님)'
     9 = '드라이버 서명 확인 실패'; 10 = '추가 구성 요소 서명 확인 실패'; 11 = 'C 드라이브 공간 부족'
     13 = '설치 전에 재부팅이 필요함 (재부팅 후 다시 실행해 주세요)'; 15 = '실행 중인 프로그램 때문에 설치 못 함'
@@ -620,6 +624,7 @@ function Invoke-Stage {
             }
             $script:T0 = Get-Date
             $args2 = @('-s', '-f', '-o', '--terminateProcesses', '--report', "`"$IntelLog`"")
+            if ($NoLog) { $args2 = @($args2 | Select-Object -First 4) }   # 인텔 설치 기록 파일도 안 만듦
             Add-Log "설치 시작: Installer.exe $($args2 -join ' ')"
             if ($Test) { $script:Stage = 'install-wait'; return }
             # 웹: 인텔 원본 exe(자동 압축 풀림)에 같은 옵션을 넘김 → 안에서 Installer.exe 실행
@@ -659,7 +664,7 @@ function Invoke-Stage {
             Set-Pct 100 '모두 완료'
             [void](Show-Info)
             Save-Result
-            Add-Log "기록 저장: $ResultFile"
+            if (-not $NoLog) { Add-Log "기록 저장: $ResultFile" }
             $script:Stage = 'done'; $timer.Stop()
             if ($code -eq 17 -or $code -eq 18) {
                 $btnReboot.Text = '지금 전원 끄기'; $script:Shutdown = $true
@@ -704,7 +709,7 @@ function Register-VendorAfterReboot {
 $rbTimer = New-Object Windows.Forms.Timer
 $rbTimer.Interval = 1000
 function Start-AutoReboot {
-    $st = @{ Server = $Server; Iwork = (Test-Iwork); Log = ($script:Lines -join "`r`n"); At = (Get-Date).ToString('s') }
+    $st = @{ Server = $Server; Iwork = (Test-Iwork); Log = $(if ($NoLog) { '' } else { $script:Lines -join "`r`n" }); At = (Get-Date).ToString('s') }
     try { [IO.File]::WriteAllText($StateFile, ($st | ConvertTo-Json), (New-Object Text.UTF8Encoding($true))) } catch {}
     $taskOk = $true
     if (-not $Test) {
